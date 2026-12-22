@@ -8,9 +8,9 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   type Http2Request,
   type Http2Response,
-  ResponseBody,
 } from "./http2"
 import { closedError, transportError } from "./http2-errors"
+import { ResponseBody } from "./response-body"
 import { type OriginStats } from "./types"
 
 export const DEFAULT_MAX_SOCKETS = 100

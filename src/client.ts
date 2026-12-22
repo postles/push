@@ -266,9 +266,12 @@ async function sendWith(
   }
 }
 
+const INVALID_VALUE =
+  /^ERR_(INVALID_CHAR|HTTP_INVALID_HEADER_VALUE|HTTP2_INVALID_HEADER_VALUE)$/
+
 function unexpected(error: unknown, target: PushTarget): DeliveryResult {
   const cause = error instanceof Error ? error : new Error(String(error))
-  if (cause instanceof TypeError) {
+  if (INVALID_VALUE.test((cause as NodeJS.ErrnoException).code ?? "")) {
     const reason = "invalid_message"
     return { status: "rejected", reason, detail: cause.message, cause, target }
   }

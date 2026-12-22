@@ -5,10 +5,9 @@ import {
   hkdfSync,
   verify,
 } from "node:crypto"
+import { spawn } from "node:child_process"
 import dns from "node:dns"
 import { once } from "node:events"
-import https from "node:https"
-import { type AddressInfo } from "node:net"
 import { setTimeout as delay } from "node:timers/promises"
 import tls from "node:tls"
 import { setFlagsFromString } from "node:v8"
@@ -85,35 +84,37 @@ const subscription = (endpoint: string) =>
     },
   })
 
+const ENDLESS_BODY_SERVER = `
+const https = require("node:https")
+const { once } = require("node:events")
+const { KEY: key, CERT: cert, BYTES } = process.env
+const chunk = Buffer.alloc(16 * 1024, 120)
+const server = https.createServer({ key, cert }, async (request, response) => {
+  request.resume()
+  response.writeHead(201)
+  for (let sent = 0; sent < Number(BYTES) && !response.destroyed; sent += chunk.length) {
+    if (!response.write(chunk)) await Promise.race([once(response, "drain"), once(response, "close")])
+  }
+})
+server.listen(0, "127.0.0.1", () => console.log(server.address().port))
+`
+
 async function serveEndlessBody(bytes: number) {
   const { key, cert } = selfSignedCertificate()
-  const chunk = Buffer.alloc(16 * 1024, 120)
-  const written: Promise<unknown>[] = []
-  const flood = https.createServer({ key, cert }, (request, response) => {
-    request.resume()
-    response.writeHead(201)
-    const write = async () => {
-      for (let sent = 0; sent < bytes; sent += chunk.length) {
-        if (response.destroyed) return
-        if (response.write(chunk)) continue
-        await Promise.race([once(response, "drain"), once(response, "close")])
-      }
-    }
-    written.push(write().catch(() => {}))
+  const child = spawn(process.execPath, ["-e", ENDLESS_BODY_SERVER], {
+    env: { KEY: key, CERT: cert, BYTES: String(bytes) },
+    stdio: ["ignore", "pipe", "inherit"],
   })
-  await new Promise<void>((resolve) => flood.listen(0, "127.0.0.1", resolve))
-  const { port } = flood.address() as AddressInfo
+  const [port] = (await once(child.stdout, "data")) as [Buffer]
   server = {
-    origin: `https://127.0.0.1:${port}`,
+    origin: `https://127.0.0.1:${String(port).trim()}`,
     ca: cert,
     received: [],
-    close: () =>
-      new Promise<void>((resolve) => {
-        flood.closeAllConnections()
-        flood.close(() => resolve())
-      }),
+    close: async () => {
+      if (child.kill()) await once(child, "exit")
+    },
   }
-  return { origin: server.origin, ca: cert, written }
+  return { origin: server.origin, ca: cert }
 }
 
 function exposeGc(): () => void {
@@ -154,7 +155,7 @@ function decrypt(body: Buffer, keys: ECDH, secret: Buffer): unknown {
 describe("createWebAdapter", () => {
   it("fails each push whose response passes 64 KB without holding the bodies in memory", async () => {
     const gc = exposeGc()
-    const { origin, ca, written } = await serveEndlessBody(1024 * 1024)
+    const { origin, ca } = await serveEndlessBody(1024 * 1024)
     const push = createWebAdapter(config, {
       connect: { ca },
       allowPrivateEndpoints: true,
@@ -165,17 +166,18 @@ describe("createWebAdapter", () => {
     gc()
     const before = process.memoryUsage().arrayBuffers
 
-    const sends = Array.from({ length: 100 }, (_, i) =>
-      send(i).catch((error: unknown) => error),
+    const sends = Promise.all(
+      Array.from({ length: 100 }, (_, i) =>
+        send(i).catch((error: unknown) => error),
+      ),
     )
-    while (written.length < 100) await delay(10)
-    await Promise.all(written)
-    await delay(50)
+    await Promise.race([sends, delay(5_000)])
+    await delay(100)
     gc()
     const growth = process.memoryUsage().arrayBuffers - before
 
     expect(growth).toBeLessThan(5 * 1024 * 1024)
-    const errors = await Promise.all(sends)
+    const errors = await sends
     expect(errors.every((error) => error instanceof TransportError)).toBe(true)
   }, 30_000)
 
