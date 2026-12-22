@@ -2,20 +2,24 @@ import { createECDH, createPrivateKey, type KeyObject } from "node:crypto"
 
 import { CredentialError } from "../errors"
 import { signJwt } from "../jwt"
+import { LruMap } from "../memo"
 import { type IssuedToken, TokenCache } from "../tokens"
 import { type WebConfig } from "./types"
 
 const LIFETIME_SECONDS = 12 * 60 * 60
 const REFRESH_BEFORE_SECONDS = 60 * 60
+export const DEFAULT_VAPID_ORIGINS = 1_000
 
 export interface VapidSigner {
   authorization(origin: string): string | Promise<string>
+  readonly size: number
 }
 
 // https://www.rfc-editor.org/rfc/rfc8292
 export function createVapidSigner(
   { vapid }: WebConfig,
   now: () => number,
+  maxOrigins = DEFAULT_VAPID_ORIGINS,
 ): VapidSigner {
   const key = readVapidKey(vapid)
   if (!/^(mailto:|https:)/.test(vapid.subject)) {
@@ -25,7 +29,7 @@ export function createVapidSigner(
       "needs a mailto: or https: URL",
     )
   }
-  const byOrigin = new Map<string, TokenCache>()
+  const byOrigin = new LruMap<string, TokenCache>(maxOrigins)
 
   const issue =
     (origin: string) =>
@@ -49,10 +53,11 @@ export function createVapidSigner(
 
   return {
     authorization(origin) {
-      let tokens = byOrigin.get(origin)
-      if (!tokens)
-        byOrigin.set(origin, (tokens = new TokenCache(issue(origin), now)))
-      return tokens.get()
+      const create = () => new TokenCache(issue(origin), now)
+      return byOrigin.get(origin, create).get()
+    },
+    get size() {
+      return byOrigin.size
     },
   }
 }

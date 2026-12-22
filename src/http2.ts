@@ -10,6 +10,7 @@ import {
   streamError,
   transportError,
 } from "./http2-errors"
+import { ResponseBody } from "./response-body"
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 export const DEFAULT_MAX_CONNECTIONS = 4
@@ -280,24 +281,30 @@ export class Http2Client {
         const closed = transportError("refused_stream", "HTTP/2 session closed")
         return reject(isUsable(connection) ? error : closed)
       }
-      const chunks: Buffer[] = []
+      const received = new ResponseBody()
       let response: http2.IncomingHttpHeaders | undefined
       let ended = false
       let failure: Error | undefined
-      stream.on("response", (received) => (response = received))
-      stream.on("data", (chunk: Buffer) => chunks.push(chunk))
+      stream.on("response", (reply) => (response = reply))
+      stream.on("data", (chunk: Buffer) => {
+        if (!received.add(chunk)) stream.close(http2.constants.NGHTTP2_CANCEL)
+      })
       stream.on("end", () => (ended = true))
       stream.on("error", (error) => (failure = error))
       stream.on("close", () => {
         this.release(connection)
         if (signal.aborted) return reject(aborted(signal.reason, stream))
+        if (received.overflow) return reject(received.overflow)
         if (!response || !ended) {
           if (isOutOfStreams(failure)) this.rotate(connection)
           return reject(streamError(stream, failure, connection.lastStreamId))
         }
-        const status = Number(response[":status"])
-        const text = Buffer.concat(chunks).toString("utf8")
-        resolve({ status, headers: response, body: text })
+        try {
+          const status = Number(response[":status"])
+          resolve({ status, headers: response, body: received.text() })
+        } catch (error) {
+          reject(transportError("reset", String(error), error, true))
+        }
       })
       stream.end(body)
     })

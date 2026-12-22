@@ -19,7 +19,10 @@ const push = createPushClient({
   apns: { teamId, keyId, key: apnsKeyPem, topic: "com.example.app" },
   fcm: { projectId, clientEmail, privateKey },
   web: { vapid: { subject: "mailto:ops@example.com", publicKey, privateKey } },
-  hooks: { onResult: (result) => log(result) },
+  hooks: {
+    onResult: ({ status, reason, target, durationMs }) =>
+      log({ status, reason, platform: target.platform, durationMs }),
+  },
 })
 
 const results = await push.send(
@@ -59,7 +62,7 @@ await push.close({ timeoutMs: 10_000 })
 
 Hex tokens can be any length or letter case; the ADM prefix also ignores case. An empty string returns `invalid_token` without a request. Use `apns(token, { pushType: "voip" })` for VoIP tokens, `apns(token, { pushType: "liveactivity" })` for Live Activity tokens, `apns(token, { topic })` to choose a topic, or `apns`, `fcm`, `web` and `adm` to force a service.
 
-- **`send(targets, message, { concurrency, signal })`** resolves with one result per target, in input order. A message one service refuses resolves `rejected` for that service's targets while the others are still sent. Aborting the signal rejects the call, and so does an unexpected error from a send; either way no further targets are sent. Calling `send` or `sendStream` on a closed client throws `ClientClosedError`.
+- **`send(targets, message, { concurrency, signal })`** resolves with one result per target, in input order. A message one service refuses resolves `rejected` for that service's targets while the others are still sent. Aborting the signal rejects the call and no further targets are sent. An unexpected error from one target does not stop the others: that target resolves `rejected` with `invalid_message` when Node refused a header value, otherwise `uncertain`, with the error as `cause`. Calling `send` or `sendStream` on a closed client throws `ClientClosedError`.
 - **`sendStream(targets, message, { concurrency, signal })`** takes any iterable or async iterable of targets and yields results as they complete. It only pulls the next target while fewer than `concurrency` (default 100) sends are in flight. `concurrency` must be a whole number of at least 1.
 - **`close({ timeoutMs })`** stops new sends and releases connections. Clients created with identical credentials share connections, so a provider per project does not open one connection each. The last client to close a shared connection drains it: sends still waiting resolve `retryable`, sends still in flight after `timeoutMs` (default 10 seconds) resolve `uncertain`, and none of them throws. A client that shares its connection with another client only lets go of it.
 - **A message object is encoded once and that encoding is reused** for every device and every later send of the same object, so treat a message as read-only once sent and build a new object for new content.
@@ -111,7 +114,8 @@ To send one real push, set `FCM_SERVICE_ACCOUNT_FILE` to the service account JSO
 
 - **Credentials**: `vapid: { subject, publicKey, privateKey }` with base64url keys, the format `web-push` uses, so existing VAPID keys work unchanged. `subject` is a `mailto:` or `https:` URL. A malformed or mismatched key throws `CredentialError` when the client is created.
 - **Encryption**: each push is encrypted for its subscription with `aes128gcm` (RFC 8291) using a fresh sender key, and signed with a VAPID JWT (RFC 8292) that is cached per push service origin for 11 hours. A subscription with a malformed endpoint or keys resolves `invalid_token` without a request.
-- **Connections**: push services live on many hosts, so Web Push uses keep-alive HTTPS/1.1 with up to `maxConnections` sockets per host (default 100). `onConnection` events are not emitted, and `stats()` reports every push service together under `web`.
+- **Endpoints**: subscribers choose the endpoint URL, so its host is resolved once before each send and the push resolves `invalid_token` without a connection when any address is loopback, link-local, private (RFC 1918), CGNAT, unique-local IPv6, multicast or unspecified. The connection then uses the address that was checked, so a second DNS answer cannot redirect it. A response body over 64 KB is dropped and the push resolves `uncertain` with `reset`.
+- **Connections**: push services live on many hosts, so Web Push uses keep-alive HTTPS/1.1 with up to `maxConnections` sockets per host (default 100) and 256 in total. At most 8 idle sockets are kept per host, each closed after 30 seconds unused. `onConnection` events are not emitted, and `stats()` reports every push service together under `web`.
 - **Headers**: `ttlSeconds` sets `TTL` (default 28 days), `web.urgency` or else `priority` sets `Urgency`, and `web.topic` or else `collapseKey` sets `Topic`, which must be URL-safe base64 of at most 32 characters or that subscription is `rejected` with `invalid_message`.
 - **Payload**: a JSON object with `title`, `body`, `badge`, `sound`, `web.icon`, `web.image`, `web.url` and `data`, with `web.raw` deep-merged over it so it can match what your service worker already reads. `web.declarative: true` sends Safari's [Declarative Web Push](https://webkit.org/blog/16535/meet-declarative-web-push/) format instead (`web_push: 8030`, `notification.title` and `notification.navigate` from `web.url`, both required, or `invalid_message`) with `Content-Type: application/notification+json`. A body over 4096 bytes after encryption is not sent and resolves `rejected` with `payload_too_large`.
 - **Results**: any 2xx is `sent`, with the push service's `Location` as `id`. 404 and 410 give `invalid_token`, 413 gives `rejected`, and the rest follow the defaults above.

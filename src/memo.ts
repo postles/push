@@ -16,3 +16,27 @@ export class MessageCache<T> {
     return entry
   }
 }
+
+export class LruMap<K, V> {
+  private readonly entries = new Map<K, V>()
+  private readonly limit: number
+
+  constructor(limit: number) {
+    this.limit = limit
+  }
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  get(key: K, build: () => V): V {
+    let value = this.entries.get(key)
+    if (value === undefined) value = build()
+    else this.entries.delete(key)
+    this.entries.set(key, value)
+    if (this.entries.size > this.limit) {
+      this.entries.delete(this.entries.keys().next().value as K)
+    }
+    return value
+  }
+}

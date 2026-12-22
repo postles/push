@@ -70,8 +70,12 @@ function leasePlatform<P extends Platform>(
   const onEvent =
     onConnection &&
     ((event: ConnectionEvent) => void observe(() => onConnection(event)))
-  return leaseAdapter(platform, platformConfig, () =>
-    factory(platformConfig, { onEvent }),
+  const options = { onEvent }
+  return leaseAdapter(
+    platform,
+    platformConfig,
+    () => factory(platformConfig, options),
+    options,
   )
 }
 
@@ -251,7 +255,7 @@ async function sendWith(
         target,
       }
     }
-    if (!(error instanceof TransportError)) throw error
+    if (!(error instanceof TransportError)) return unexpected(error, target)
     const { reason, retryAfterSeconds, written } = error
     return {
       status: written ? "uncertain" : "retryable",
@@ -260,4 +264,16 @@ async function sendWith(
       target,
     }
   }
+}
+
+const INVALID_VALUE =
+  /^ERR_(INVALID_CHAR|HTTP_INVALID_HEADER_VALUE|HTTP2_INVALID_HEADER_VALUE)$/
+
+function unexpected(error: unknown, target: PushTarget): DeliveryResult {
+  const cause = error instanceof Error ? error : new Error(String(error))
+  if (INVALID_VALUE.test((cause as NodeJS.ErrnoException).code ?? "")) {
+    const reason = "invalid_message"
+    return { status: "rejected", reason, detail: cause.message, cause, target }
+  }
+  return { status: "uncertain", detail: cause.message, cause, target }
 }

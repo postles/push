@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Typecheck, test & build
@@ -41,4 +44,4 @@ jobs:
         run: pnpm build
 
       - name: Check package types
-        run: npx --yes @arethetypeswrong/cli@0.18.5 --pack .
+        run: pnpm exec attw --pack .
