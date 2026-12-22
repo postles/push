@@ -5,11 +5,23 @@ import {
   hkdfSync,
   verify,
 } from "node:crypto"
+import dns from "node:dns"
+import { once } from "node:events"
+import https from "node:https"
+import { type AddressInfo } from "node:net"
+import { setTimeout as delay } from "node:timers/promises"
+import tls from "node:tls"
+import { setFlagsFromString } from "node:v8"
+import { runInNewContext } from "node:vm"
 
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { type Adapter } from "../adapter"
-import { CredentialError, PayloadTooLargeError } from "../errors"
+import {
+  CredentialError,
+  PayloadTooLargeError,
+  TransportError,
+} from "../errors"
 import { web } from "../targets"
 import {
   type HttpsJsonServer,
@@ -17,9 +29,11 @@ import {
   serveHttpsJson,
   testKeys,
 } from "../test/fixtures"
+import { selfSignedCertificate } from "../test/http2-server"
 import { type PushMessage } from "../types"
 import { createWebAdapter } from "./adapter"
 import { type WebConfig, type WebTarget } from "./types"
+import { createVapidSigner } from "./vapid"
 
 const jwk = testKeys.ec.privateKey.export({ format: "jwk" })
 const vapidPublicKey = Buffer.concat([
@@ -43,6 +57,7 @@ let server: HttpsJsonServer | undefined
 let adapter: Adapter<WebTarget> | undefined
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await adapter?.close()
   await server?.close()
 })
@@ -52,16 +67,58 @@ async function startPushService(
   now?: () => number,
 ) {
   server = await serveHttpsJson(({ path }) => handle(path))
-  adapter = createWebAdapter(config, { connect: { ca: server.ca }, now })
-  const target = (path = "/push/sub-1") =>
-    web({
-      endpoint: server!.origin + path,
-      keys: {
-        p256dh: subscriber.getPublicKey().toString("base64url"),
-        auth: auth.toString("base64url"),
-      },
-    })
+  adapter = createWebAdapter(config, {
+    connect: { ca: server.ca },
+    now,
+    allowPrivateEndpoints: true,
+  })
+  const target = (path = "/push/sub-1") => subscription(server!.origin + path)
   return { adapter, received: server.received, origin: server.origin, target }
+}
+
+const subscription = (endpoint: string) =>
+  web({
+    endpoint,
+    keys: {
+      p256dh: subscriber.getPublicKey().toString("base64url"),
+      auth: auth.toString("base64url"),
+    },
+  })
+
+async function serveEndlessBody(bytes: number) {
+  const { key, cert } = selfSignedCertificate()
+  const chunk = Buffer.alloc(16 * 1024, 120)
+  const written: Promise<unknown>[] = []
+  const flood = https.createServer({ key, cert }, (request, response) => {
+    request.resume()
+    response.writeHead(201)
+    const write = async () => {
+      for (let sent = 0; sent < bytes; sent += chunk.length) {
+        if (response.destroyed) return
+        if (response.write(chunk)) continue
+        await Promise.race([once(response, "drain"), once(response, "close")])
+      }
+    }
+    written.push(write().catch(() => {}))
+  })
+  await new Promise<void>((resolve) => flood.listen(0, "127.0.0.1", resolve))
+  const { port } = flood.address() as AddressInfo
+  server = {
+    origin: `https://127.0.0.1:${port}`,
+    ca: cert,
+    received: [],
+    close: () =>
+      new Promise<void>((resolve) => {
+        flood.closeAllConnections()
+        flood.close(() => resolve())
+      }),
+  }
+  return { origin: server.origin, ca: cert, written }
+}
+
+function exposeGc(): () => void {
+  setFlagsFromString("--expose-gc")
+  return runInNewContext("gc") as () => void
 }
 
 function decrypt(body: Buffer, keys: ECDH, secret: Buffer): unknown {
@@ -95,6 +152,69 @@ function decrypt(body: Buffer, keys: ECDH, secret: Buffer): unknown {
 }
 
 describe("createWebAdapter", () => {
+  it("fails each push whose response passes 64 KB without holding the bodies in memory", async () => {
+    const gc = exposeGc()
+    const { origin, ca, written } = await serveEndlessBody(1024 * 1024)
+    const push = createWebAdapter(config, {
+      connect: { ca },
+      allowPrivateEndpoints: true,
+    })
+    adapter = push
+    const send = (i: number) =>
+      push.send(subscription(`${origin}/push/${i}`), { title: "Hi" }, {})
+    gc()
+    const before = process.memoryUsage().arrayBuffers
+
+    const sends = Array.from({ length: 100 }, (_, i) =>
+      send(i).catch((error: unknown) => error),
+    )
+    while (written.length < 100) await delay(10)
+    await Promise.all(written)
+    await delay(50)
+    gc()
+    const growth = process.memoryUsage().arrayBuffers - before
+
+    expect(growth).toBeLessThan(5 * 1024 * 1024)
+    const errors = await Promise.all(sends)
+    expect(errors.every((error) => error instanceof TransportError)).toBe(true)
+  }, 30_000)
+
+  it("refuses loopback, private and link-local endpoints before connecting", async () => {
+    const push = createWebAdapter(config)
+    adapter = push
+    const connect = vi.spyOn(tls, "connect")
+    const lookup = vi.spyOn(dns.promises, "lookup")
+    const endpoints = [
+      "https://push.internal.example/x",
+      "https://127.0.0.1:8443/x",
+      "https://10.0.0.5/x",
+      "https://[::1]/x",
+      "https://169.254.169.254/x",
+    ]
+    lookup.mockResolvedValueOnce([{ address: "10.0.0.5", family: 4 }] as never)
+
+    const results = []
+    for (const endpoint of endpoints) {
+      const target = subscription(endpoint)
+      results.push(await push.send(target, { title: "Hi" }, {}))
+    }
+
+    expect(results.map((result) => result.status)).toEqual(
+      endpoints.map(() => "invalid_token"),
+    )
+    expect(connect).not.toHaveBeenCalled()
+  })
+
+  it("keeps VAPID tokens for at most 1,000 push service origins", async () => {
+    const signer = createVapidSigner(config, Date.now)
+
+    for (let i = 0; i < 5_000; i++) {
+      await signer.authorization(`https://push-${i}.example`)
+    }
+
+    expect(signer.size).toBe(1_000)
+  })
+
   it("encrypts a body the subscriber can decrypt, with the RFC 8030 headers", async () => {
     const { adapter, received, target } = await startPushService()
     const message: PushMessage = {

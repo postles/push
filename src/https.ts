@@ -1,4 +1,5 @@
 import https from "node:https"
+import { type LookupFunction } from "node:net"
 import { setTimeout as delay } from "node:timers/promises"
 
 import { type AdapterOptions } from "./adapter"
@@ -7,11 +8,19 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   type Http2Request,
   type Http2Response,
+  ResponseBody,
 } from "./http2"
 import { closedError, transportError } from "./http2-errors"
 import { type OriginStats } from "./types"
 
 export const DEFAULT_MAX_SOCKETS = 100
+export const DEFAULT_MAX_TOTAL_SOCKETS = 256
+export const DEFAULT_MAX_FREE_SOCKETS = 8
+export const FREE_SOCKET_TIMEOUT_MS = 30_000
+
+export interface HttpsRequest extends Http2Request {
+  lookup?: LookupFunction
+}
 
 interface InFlight {
   written: () => boolean
@@ -31,11 +40,14 @@ export class HttpsClient {
       ...options.connect,
       keepAlive: true,
       maxSockets: options.maxConnections ?? DEFAULT_MAX_SOCKETS,
+      maxTotalSockets: DEFAULT_MAX_TOTAL_SOCKETS,
+      maxFreeSockets: DEFAULT_MAX_FREE_SOCKETS,
+      timeout: FREE_SOCKET_TIMEOUT_MS,
     })
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
   }
 
-  request(url: string, options: Http2Request = {}): Promise<Http2Response> {
+  request(url: string, options: HttpsRequest = {}): Promise<Http2Response> {
     if (options.signal?.aborted) return Promise.reject(options.signal.reason)
     if (this.closing) return Promise.reject(closedError())
     const pending = this.exchange(url, options)
@@ -70,10 +82,11 @@ export class HttpsClient {
 
   private exchange(
     url: string,
-    { method = "POST", headers, body, signal, timeoutMs }: Http2Request,
+    { method = "POST", headers, body, signal, timeoutMs, lookup }: HttpsRequest,
   ): Promise<Http2Response> {
     const { promise, resolve, reject } = Promise.withResolvers<Http2Response>()
-    const request = https.request(url, { method, headers, agent: this.agent })
+    const agent = this.agent
+    const request = https.request(url, { method, headers, agent, lookup })
     let written = false
     const fail = (error: unknown) => {
       reject(error)
@@ -93,16 +106,22 @@ export class HttpsClient {
     })
     request.on("error", (error) => reject(socketError(error, written)))
     request.on("response", (response) => {
-      const chunks: Buffer[] = []
-      response.on("data", (chunk: Buffer) => chunks.push(chunk))
+      const received = new ResponseBody()
+      response.on("data", (chunk: Buffer) => {
+        if (!received.add(chunk)) fail(received.overflow)
+      })
       response.on("error", (error) => reject(socketError(error, true)))
-      response.on("end", () =>
-        resolve({
-          status: response.statusCode ?? 0,
-          headers: response.headers,
-          body: Buffer.concat(chunks).toString("utf8"),
-        }),
-      )
+      response.on("end", () => {
+        try {
+          resolve({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: received.text(),
+          })
+        } catch (error) {
+          reject(transportError("reset", String(error), error, true))
+        }
+      })
     })
     request.end(body)
 

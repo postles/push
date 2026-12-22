@@ -60,6 +60,21 @@ function adapter(overrides: Partial<ApnsConfig> = {}, now?: () => number) {
 }
 
 describe("APNs adapter", () => {
+  it("does not share a connection between adapters with different connect options", async () => {
+    await serve(() => ({ status: 200 }))
+    const { origin, ca } = server!
+    const first = adapter()
+    const second = createApnsAdapter(config, {
+      origin,
+      connect: { ca, servername: "localhost" },
+    })
+    adapters.push(second)
+
+    await first.send(apns("a"), { title: "Hi" }, {})
+
+    expect(second.stats?.()).toEqual({})
+  })
+
   it("names the malformed credential field when the adapter is created", () => {
     const cases: Array<[Partial<ApnsConfig>, string]> = [
       [{ teamId: "team" }, "teamId"],

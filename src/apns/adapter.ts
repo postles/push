@@ -2,7 +2,7 @@ import { type Adapter, type AdapterOptions } from "../adapter"
 import { CredentialError } from "../errors"
 import { Http2Client } from "../http2"
 import { readPrivateKey, signJwt } from "../jwt"
-import { share } from "../pool"
+import { share, transportKey } from "../pool"
 import { header, toSendResult } from "../response"
 import { type IssuedToken, TokenCache } from "../tokens"
 import { encodeRequest } from "./payload"
@@ -35,7 +35,8 @@ export function createApnsAdapter(
   const origin =
     options.origin ??
     (config.production ? APNS_ORIGINS.production : APNS_ORIGINS.sandbox)
-  const connectionKey = `apns ${config.teamId} ${origin}`
+  const transport = transportKey(options)
+  const connectionKey = `apns ${config.teamId} ${origin} ${transport}`
   const connection = share(connectionKey, () => new Http2Client(options))
   const http = connection.value
   const signToken = (nowMs: number): IssuedToken => {

@@ -19,6 +19,7 @@ export const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000
 export const DEFAULT_MAX_STREAMS_PER_CONNECTION = 2 ** 29
 export const DEFAULT_CLOSE_TIMEOUT_MS = 10_000
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+export const MAX_RESPONSE_BYTES = 64 * 1024
 const DEFAULT_MAX_CONCURRENT_STREAMS = 100
 
 export interface Http2ClientOptions {
@@ -280,24 +281,30 @@ export class Http2Client {
         const closed = transportError("refused_stream", "HTTP/2 session closed")
         return reject(isUsable(connection) ? error : closed)
       }
-      const chunks: Buffer[] = []
+      const body = new ResponseBody()
       let response: http2.IncomingHttpHeaders | undefined
       let ended = false
       let failure: Error | undefined
       stream.on("response", (received) => (response = received))
-      stream.on("data", (chunk: Buffer) => chunks.push(chunk))
+      stream.on("data", (chunk: Buffer) => {
+        if (!body.add(chunk)) stream.close(http2.constants.NGHTTP2_CANCEL)
+      })
       stream.on("end", () => (ended = true))
       stream.on("error", (error) => (failure = error))
       stream.on("close", () => {
         this.release(connection)
         if (signal.aborted) return reject(aborted(signal.reason, stream))
+        if (body.overflow) return reject(body.overflow)
         if (!response || !ended) {
           if (isOutOfStreams(failure)) this.rotate(connection)
           return reject(streamError(stream, failure, connection.lastStreamId))
         }
-        const status = Number(response[":status"])
-        const text = Buffer.concat(chunks).toString("utf8")
-        resolve({ status, headers: response, body: text })
+        try {
+          const status = Number(response[":status"])
+          resolve({ status, headers: response, body: body.text() })
+        } catch (error) {
+          reject(transportError("reset", String(error), error, true))
+        }
       })
       stream.end(body)
     })
@@ -359,4 +366,27 @@ export class Http2Client {
 
 function isUsable({ session }: Connection): boolean {
   return !session.closed && !session.destroyed
+}
+
+export class ResponseBody {
+  private readonly chunks: Buffer[] = []
+  private size = 0
+  overflow?: TransportError
+
+  add(chunk: Buffer): boolean {
+    if (this.overflow) return false
+    this.size += chunk.length
+    if (this.size > MAX_RESPONSE_BYTES) {
+      const message = `Response body is over ${MAX_RESPONSE_BYTES} bytes`
+      this.overflow = transportError("reset", message, undefined, true)
+      this.chunks.length = 0
+      return false
+    }
+    this.chunks.push(chunk)
+    return true
+  }
+
+  text(): string {
+    return Buffer.concat(this.chunks).toString("utf8")
+  }
 }

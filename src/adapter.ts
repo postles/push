@@ -12,6 +12,8 @@ import {
 export interface AdapterOptions extends Http2ClientOptions {
   origin?: string
   now?: () => number
+  /** Lets Web Push reach loopback and private-network endpoints, for tests against a local server. */
+  allowPrivateEndpoints?: boolean
 }
 
 export interface AdapterSendOptions {

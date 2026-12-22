@@ -1,3 +1,4 @@
+import { validateHeaderValue } from "node:http"
 import http2 from "node:http2"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
@@ -56,13 +57,6 @@ const delayed = (ms: number): Adapter => ({
   async send(target) {
     await new Promise((resolve) => setTimeout(resolve, ms))
     return { status: "sent", target }
-  },
-  async close() {},
-})
-
-const throwing = (error: Error): Adapter => ({
-  async send() {
-    throw error
   },
   async close() {},
 })
@@ -190,15 +184,6 @@ describe("createPushClient", () => {
     ])
   })
 
-  it("rejects instead of reporting retryable for a non-transport error", async () => {
-    const error = new TypeError(
-      "Cannot read properties of undefined (reading 'timeout')",
-    )
-    const client = createClient({ apns: throwing(error) })
-
-    await expect(client.send([apns("a")], { title: "Hi" })).rejects.toBe(error)
-  })
-
   it("resolves send() when an onResult hook throws", async () => {
     const client = createClient(
       { apns: delayed(0) },
@@ -216,23 +201,28 @@ describe("createPushClient", () => {
     expect(results).toMatchObject([{ status: "sent", target: apns("a") }])
   })
 
-  it("stops sending further targets after a send throws", async () => {
-    let sent = 0
+  it("returns a result for every target when one has an invalid header value", async () => {
     const client = createClient({
       apns: {
-        async send() {
-          sent++
-          throw new Error("boom")
+        async send(target) {
+          if (target.platform === "apns" && target.token === "bad") {
+            validateHeaderValue("apns-id", "a\nb")
+          }
+          return { status: "sent", target }
         },
         async close() {},
       },
     })
-    const targets = Array.from({ length: 300 }, (_, i) => apns(String(i)))
 
-    await expect(client.send(targets, { title: "Hi" })).rejects.toThrow("boom")
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    const results = await client.send([apns("a"), apns("bad"), apns("b")], {
+      title: "Hi",
+    })
 
-    expect(sent).toBeLessThan(targets.length)
+    expect(results).toMatchObject([
+      { status: "sent", target: apns("a") },
+      { status: "rejected", reason: "invalid_message", target: apns("bad") },
+      { status: "sent", target: apns("b") },
+    ])
   })
 
   it("rejects send() when the signal is aborted", async () => {

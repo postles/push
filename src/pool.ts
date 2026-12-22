@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 
-import { type Adapter } from "./adapter"
+import { type Adapter, type AdapterOptions } from "./adapter"
 import { normalizePem } from "./jwt"
 import { type CloseOptions, type Platform } from "./types"
 
@@ -55,14 +55,23 @@ export function leaseAdapter(
   platform: Platform,
   config: unknown,
   create: () => Adapter,
+  options: AdapterOptions = {},
 ): AdapterLease {
-  const { value, release } = share(credentialKey(platform, config), create)
+  const key = `${platform}:${hash(config)}:${transportKey(options)}`
+  const { value, release } = share(key, create)
   return { adapter: value, release }
 }
 
-function credentialKey(platform: Platform, config: unknown): string {
-  const hash = createHash("sha256").update(stableStringify(config))
-  return `${platform}:${hash.digest("hex")}`
+export function transportKey({
+  onEvent,
+  now,
+  ...transport
+}: AdapterOptions): string {
+  return hash(transport)
+}
+
+function hash(value: unknown): string {
+  return createHash("sha256").update(stableStringify(value)).digest("hex")
 }
 
 function stableStringify(value: unknown): string {
